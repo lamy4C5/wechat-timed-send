@@ -10,17 +10,30 @@ struct WeChatChat {
     static let bundleID = "com.tencent.xinWeChat"
     static let rehearsalTitles: Set<String> = ["File Transfer", "文件传输助手", "檔案傳輸助手", "文件傳輸助手"]
     private static let sendLabels: Set<String> = ["Send", "发送", "傳送", "發送", "发送消息", "傳送訊息"]
+    /// Accessibility description of the message table in WeChat 3.x.
+    private static let legacyMessageTables: Set<String> = ["Messages", "消息", "訊息"]
+
+    /// WeChat 4 labels its elements with identifiers and has a Send button.
+    /// WeChat 3.x has neither: the input box's title is the chat name, and Return sends.
+    enum Layout { case current, legacy }
 
     let app: NSRunningApplication
     let window: AXUIElement
+    let layout: Layout
     let titleElement: AXUIElement
     let editor: AXUIElement
-    let sendButton: AXUIElement
+    let sendButton: AXUIElement?
     let messages: AXUIElement?
 
-    var title: String? { Self.attribute(titleElement, kAXValueAttribute) as? String }
+    var title: String? {
+        Self.attribute(titleElement, layout == .legacy ? kAXTitleAttribute : kAXValueAttribute) as? String
+    }
     var draft: String? { Self.attribute(editor, kAXValueAttribute) as? String }
-    var sendEnabled: Bool { Self.attribute(sendButton, kAXEnabledAttribute) as? Bool == true }
+    /// WeChat 3.x has no Send button; there a non-empty draft is what Return needs.
+    var sendEnabled: Bool {
+        guard let sendButton else { return draft?.isEmpty == false }
+        return Self.attribute(sendButton, kAXEnabledAttribute) as? Bool == true
+    }
 
     static func read() throws -> WeChatChat {
         guard AXIsProcessTrusted() else {
@@ -38,6 +51,8 @@ struct WeChatChat {
         var title: AXUIElement?
         var editor: AXUIElement?
         var messages: AXUIElement?
+        var legacyMessages: AXUIElement?
+        var textAreas: [AXUIElement] = []
         var buttons: [AXUIElement] = []
         var queue = [window]
         var index = 0
@@ -52,7 +67,12 @@ struct WeChatChat {
             case "chat_message_list": messages = element
             default: break
             }
+            if role == kAXTableRole, let label = attribute(element, kAXDescriptionAttribute) as? String,
+               legacyMessageTables.contains(label) {
+                legacyMessages = element
+            }
             if role == kAXListRole || role == kAXTableRole || role == kAXOutlineRole { continue }
+            if role == kAXTextAreaRole { textAreas.append(element) }
             if role == kAXButtonRole {
                 buttons.append(element)
             } else {
@@ -61,12 +81,16 @@ struct WeChatChat {
         }
 
         let sendButtons = buttons.filter(isSendButton)
-        guard let title, let editor, sendButtons.count == 1,
-              let sendButton = sendButtons.first else {
-            throw BookingError("微信当前没有可识别的聊天输入框和发送按钮。请打开主窗口中的私聊。")
+        if let title, let editor, sendButtons.count == 1, let sendButton = sendButtons.first {
+            return Self(app: app, window: window, layout: .current, titleElement: title, editor: editor,
+                        sendButton: sendButton, messages: messages)
         }
-        return Self(app: app, window: window, titleElement: title, editor: editor,
-                    sendButton: sendButton, messages: messages)
+        if textAreas.count == 1, let editor = textAreas.first,
+           let name = attribute(editor, kAXTitleAttribute) as? String, !name.isEmpty {
+            return Self(app: app, window: window, layout: .legacy, titleElement: editor, editor: editor,
+                        sendButton: nil, messages: legacyMessages)
+        }
+        throw BookingError("微信当前没有可识别的聊天输入框。请打开主窗口中的私聊。")
     }
 
     func prepare(_ message: String) throws {
@@ -128,6 +152,14 @@ struct WeChatChat {
 
     func visibleMessageCount(matching text: String) -> Int? {
         guard let messages else { return nil }
+        if layout == .legacy {
+            // Row → cell → message view titled "<sender>Said:<text>".
+            return Self.children(messages).suffix(16).count { row in
+                guard let view = Self.children(row).first.map(Self.children)?.first,
+                      let title = Self.attribute(view, kAXTitleAttribute) as? String else { return false }
+                return Self.legacyMessage(title, matches: text)
+            }
+        }
         return Self.children(messages).suffix(16).count { element in
             guard Self.attribute(element, kAXIdentifierAttribute) as? String == "chat_bubble_item_view" else {
                 return false
@@ -136,6 +168,10 @@ struct WeChatChat {
                 Self.attribute(element, key) as? String == text
             }
         }
+    }
+
+    static func legacyMessage(_ title: String, matches text: String) -> Bool {
+        title.hasSuffix(":" + text)
     }
 
     private static func focusedWindow(_ root: AXUIElement) -> AXUIElement? {
